@@ -16,13 +16,16 @@ Apply monkey-patch function to models
 """
 
 import sys
+from functools import wraps
 from types import SimpleNamespace
 from typing import Optional
 
 import torch
+import torch.nn as nn
 from transformers.modeling_flash_attention_utils import _flash_attention_forward
 from transformers.modeling_utils import PreTrainedModel
 
+from verl.models.transformers.fused_lm_head import fused_lm_head_forward
 from verl.utils.import_utils import is_trl_available
 from verl.utils.transformers_compat import is_transformers_version_in_range
 from verl.utils.ulysses import (
@@ -243,12 +246,19 @@ def patch_forward_with_backends(
         use_fused_kernels (bool): Whether to use fused kernels.
         fused_kernels_backend (str): The backend to use for fused kernels.
     """
-    if not use_fused_kernels or fused_kernels_backend not in ["triton", "torch", "liger"]:
-        print(
-            f"Skipping monkey patch for {model.__class__.__name__} as use_fused_kernels is "
-            f"{use_fused_kernels} or fused_kernels_backend is {fused_kernels_backend}"
-        )
+    if not use_fused_kernels:
+        print(f"Skipping monkey patch for {model.__class__.__name__} as use_fused_kernels is {use_fused_kernels}")
         return
+
+    if fused_kernels_backend in (None, "auto"):
+        from verl.workers.config.model import resolve_fused_kernel_backend
+
+        fused_kernels_backend = resolve_fused_kernel_backend(fused_kernels_backend)
+    if fused_kernels_backend not in ("triton", "torch", "liger", "tilelang"):
+        raise ValueError(
+            f"Unsupported fused_kernels_backend: {fused_kernels_backend}. "
+            "Choose 'triton', 'torch', 'liger', or 'tilelang'."
+        )
 
     forward_with_torch_backend_function = model.__class__.forward
     forward_with_triton_backend_function = model.__class__.forward
@@ -272,23 +282,129 @@ def patch_forward_with_backends(
 
         forward_with_torch_backend_function = forward_with_torch_backend
         forward_with_triton_backend_function = forward_with_triton_backend
-    else:
+    elif hasattr(model, "model") and hasattr(model, "lm_head"):
         from verl.models.transformers.dense_common import forward_with_torch_backend, forward_with_triton_backend
 
         forward_with_torch_backend_function = forward_with_torch_backend
         forward_with_triton_backend_function = forward_with_triton_backend
+    else:
+        raise NotImplementedError(
+            f"Fused kernels are not supported for {model.__class__.__name__}: "
+            "expected standard HF (`self.model` + `self.lm_head`) architecture. "
+            "Set `use_fused_kernels=False`."
+        )
 
     model._verl_fused_kernels_backend = fused_kernels_backend
-    if fused_kernels_backend == "triton":
+    if fused_kernels_backend in ("triton", "tilelang"):
         model.__class__.forward = forward_with_triton_backend_function
-        print(f"Using Triton backend for fused kernels in {model.__class__.__name__}")
+        print(f"Using {fused_kernels_backend.capitalize()} backend for fused kernels in {model.__class__.__name__}")
     elif fused_kernels_backend in ("torch", "liger"):
         model.__class__.forward = forward_with_torch_backend_function
         print(f"Using {fused_kernels_backend.capitalize()} backend for fused kernels in {model.__class__.__name__}")
     else:
         raise ValueError(
-            f"Unsupported fused_kernels_backend: {fused_kernels_backend}. Choose 'triton', 'torch', or 'liger'."
+            f"Unsupported fused_kernels_backend: {fused_kernels_backend}. "
+            "Choose 'triton', 'torch', 'liger', or 'tilelang'."
         )
+
+
+def _resolve_veomni_lm_head(model: nn.Module) -> Optional[nn.Module]:
+    get_output_embeddings = getattr(model, "get_output_embeddings", None)
+    lm_head = get_output_embeddings() if callable(get_output_embeddings) else None
+    if lm_head is None:
+        lm_head = getattr(model, "lm_head", None)
+    return lm_head if isinstance(lm_head, nn.Module) else None
+
+
+def patch_veomni_forward_with_backends(
+    model: PreTrainedModel,
+    use_fused_kernels: bool = False,
+    fused_kernels_backend: str = None,
+):
+    """Route VeOmni's fused output head through verl's fused-linear backends.
+
+    VeOmni model forwards already expose a loss-function hook and preserve
+    model-specific outputs, so replacing that hook is safer than replacing the
+    full forward with an HF adapter. The small forward wrapper only promotes
+    the auxiliary top-k result to the common ``output.topk_log_probs`` field.
+    """
+    if not use_fused_kernels:
+        return
+    if fused_kernels_backend == "auto":
+        from verl.workers.config.model import resolve_fused_kernel_backend
+
+        fused_kernels_backend = resolve_fused_kernel_backend(fused_kernels_backend)
+    if fused_kernels_backend not in ("triton", "torch", "liger", "tilelang"):
+        raise ValueError(
+            f"Unsupported fused_kernels_backend: {fused_kernels_backend}. "
+            "Choose 'triton', 'torch', 'liger', or 'tilelang'."
+        )
+    if getattr(model, "_verl_veomni_fused_linear_patched", False):
+        return
+
+    def fused_loss_function(
+        logits=None,
+        labels=None,
+        vocab_size=None,
+        num_items_in_batch=None,
+        ignore_index=-100,
+        shift_labels=None,
+        **kwargs,
+    ):
+        assert kwargs.pop("return_log_probs", False), "return_log_probs must be True"
+
+        hidden_states = kwargs.pop("hidden_states", None)
+        kwargs.pop("weights", None)
+        topk_labels = kwargs.pop("topk_labels", None)
+        temperature = kwargs.pop("temperature", 1.0)
+        lm_head = _resolve_veomni_lm_head(model)
+        if hidden_states is None or lm_head is None:
+            raise ValueError("VeOmni fused log-prob computation requires hidden_states and an output head module")
+
+        if shift_labels is not None:
+            target_labels = shift_labels
+        elif labels is not None:
+            target_labels = torch.roll(labels, shifts=-1, dims=-1)
+        else:
+            raise ValueError("VeOmni fused log-prob computation requires labels or shift_labels")
+
+        kernel_labels = target_labels
+        if topk_labels is not None:
+            if topk_labels.shape[:-1] != target_labels.shape:
+                raise ValueError("topk_labels must have target_labels.shape as its leading dimensions")
+            kernel_labels = torch.cat((target_labels.unsqueeze(-1), topk_labels), dim=-1)
+
+        all_log_probs, entropy = fused_lm_head_forward(
+            lm_head,
+            hidden_states,
+            kernel_labels,
+            temperature,
+            fused_kernels_backend,
+            use_linear_cross_entropy=topk_labels is not None,
+        )
+        log_probs = all_log_probs[..., 0] if topk_labels is not None else all_log_probs
+        topk_log_probs = all_log_probs[..., 1:] if topk_labels is not None else None
+
+        auxiliary_output = SimpleNamespace(
+            log_probs=log_probs,
+            topk_log_probs=topk_log_probs,
+            entropy=entropy,
+        )
+        return None, None, auxiliary_output
+
+    original_forward = model.forward
+
+    @wraps(original_forward)
+    def forward_with_fused_linear(*args, **kwargs):
+        output = original_forward(*args, **kwargs)
+        auxiliary_output = getattr(output, "fused_linear_aux", None)
+        if auxiliary_output is not None and auxiliary_output.topk_log_probs is not None:
+            output.topk_log_probs = auxiliary_output.topk_log_probs
+        return output
+
+    model.loss_function = fused_loss_function
+    model.forward = forward_with_fused_linear
+    model._verl_veomni_fused_linear_patched = True
 
 
 def apply_monkey_patch(
@@ -494,7 +610,7 @@ def apply_monkey_patch(
             patch_vlm_for_ulysses_input_slicing(module.DeepseekV3ForCausalLM)
 
         if use_fused_kernels:
-            print("Not support fused kernels for KimiVL")
+            raise NotImplementedError("Fused kernels are not supported for KimiVL; set `use_fused_kernels=False`.")
 
         return
     elif model.config.model_type in ["qwen3_5", "qwen3_5_moe"]:

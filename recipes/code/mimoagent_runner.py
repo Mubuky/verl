@@ -29,6 +29,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import yaml
+from uni_agent.logging import get_current_log_context
 from uni_agent.tasks import TaskResult
 
 if TYPE_CHECKING:
@@ -100,25 +101,6 @@ def _apply_agent_model_override(
         model.config.model_name = str(model_name)
 
 
-def _session_agent_msg_path(session: SessionHandle) -> Path | None:
-    """Where this session's agent streams its messages, or None to not stream them.
-
-    Handed to the agent as ``msg_path``, so a rollout that dies mid-way still leaves its
-    partial messages on disk. The candidate list exists because Uni-Agent has written the
-    session directory both at the log root and under a ``step_*`` level.
-    """
-    log_dir = os.getenv("UNI_AGENT_LOG_DIR")
-    if not log_dir:
-        return None
-    log_root = Path(log_dir).expanduser()
-    candidates = [log_root / session.session_id]
-    candidates.extend(sorted(log_root.glob(f"step_*/{session.session_id}")))
-    run_dir = next((path for path in candidates if path.is_dir()), None)
-    if run_dir is None:
-        run_dir = log_root / "agent_logs" / session.session_id
-    return run_dir / "agent_msgs" / "main.log"
-
-
 def _prepare_swebench_import_path() -> None:
     """Prefer the prebuilt-image-aware SWE-bench fork used by the old eval."""
     base = os.getenv("SWEBENCH_BASE")
@@ -160,9 +142,9 @@ def _run_sync(
         model = _build_model(config, session.base_url or "", agent_type=agent_type)
         _apply_agent_model_override(agent_type, agent_config, model)
         agent_cls = get_agent_class(agent_type)
-        msg_path = _session_agent_msg_path(session)
-        if msg_path is not None:
-            agent_config["msg_path"] = msg_path
+        log = get_current_log_context()
+        if log and log.log_path and log.log_id == session.session_id:
+            agent_config["msg_path"] = Path(log.log_path).parent / "agent_msgs" / "main.log"
         task = _extract_task(raw_prompt, instance)
         prompt_prefix = config.get("prompt_prefix")
         if prompt_prefix:

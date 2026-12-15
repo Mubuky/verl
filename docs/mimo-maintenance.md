@@ -1,9 +1,14 @@
 # MiMo maintenance branch
 
-This branch starts at `2bc6ac46043e31855cea194236ff7548c91817c8`, the verl
-revision pinned by Uni-Agent main `78348025ac6a5383ad62f17f78e67e943472caef`.
-It adds the missing MiMo dataset and runner recipe while retaining native verl
-training, sampling, masking, and optimization.
+The 2026-12-15 integration follows Uni-Agent `b723dd69` and its pinned verl
+`769b3e600203af5257caad7b7cdb4588b75e4e2e`. The only additional upstream
+change is release `281db3f9` setting the version to 0.10.0. Newer development
+changes to the trainer and rollout interfaces are outside this pin.
+
+Only the MiMo dataset and typed runner live in this fork. The runner takes its
+session directory from Uni-Agent's bound log context, including in its worker
+thread. This removes a shared-filesystem search over every earlier step.
+Training, sampling, masking, and optimization use upstream verl.
 
 The reviewed MiMo source is `79090e58195e80a9cfe251c95ae7a78a2132b6e2`.
 Its common ancestor with the selected base is
@@ -63,10 +68,9 @@ training result.
 
 The integration targets unchanged
 `XiaomiMiMo/mimoagent@c3df8469f250b15e7906487a6d52be4c1827a509`.
-The six runner-contract cases pass without a mimoagent fork. Joint tests use
+The original runner-contract cases used
 Uni-Agent code `130b368ceeb667d16f332b83f1a360d6220cbb17` and this recipe at
-`d799866371163b0762302f2a7e5a1f09e15ee9d8`. Uni-Agent pins this companion
-revision. The initial live trials used Uni-Agent code `60f4438`.
+`d799866371163b0762302f2a7e5a1f09e15ee9d8`. These are historical identifiers. The initial live trials used Uni-Agent `60f4438`.
 
 ## Native model statistics
 
@@ -75,7 +79,7 @@ SDK model carriers reuse `mimoagent.models.TokenStats`, including the native
 is removed; consuming applications no longer need to replace counters before
 `save_traj`. Runner rewards and training algorithms are unchanged.
 
-## Validation
+## Historical validation on the November base
 
 The isolated Python 3.12.12 runtime uses Torch 2.11.0, vLLM 0.20.2,
 Transformers 5.10.4, Ray 2.58.0 and TransferQueue 0.1.11. All 244 registry

@@ -23,6 +23,7 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 @dataclass
 class CausalLMOutputForPPO(CausalLMOutputWithPast):
     log_probs: Optional[torch.FloatTensor] = None
+    topk_log_probs: Optional[torch.FloatTensor] = None
     entropy: Optional[torch.FloatTensor] = None
 
 
@@ -38,17 +39,21 @@ def forward_base_model(
     output_hidden_states: Optional[bool] = None,
     return_dict: Optional[bool] = None,
     cache_position: Optional[torch.LongTensor] = None,
+    **kwargs,
 ) -> CausalLMOutputWithPast:
     r"""
-    Copy paste LLaMa's forward
-    https://github.com/linkedin/Liger-Kernel/blob/main/src/liger_kernel/transformers/model/llama.py
+    Generic base-model forward for standard HF v5 architectures (`self.model` + `self.lm_head`),
+    forwarding multimodal and custom keyword arguments (e.g., `pixel_values`, `image_grid_thw`,
+    `cu_seqlens`) through to `self.model`.
+    """
 
-    This function should be generic enough for all pure text models.
-    ```"""
-
-    output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
+    output_attentions = (
+        output_attentions if output_attentions is not None else getattr(self.config, "output_attentions", False)
+    )
     output_hidden_states = (
-        output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
+        output_hidden_states
+        if output_hidden_states is not None
+        else getattr(self.config, "output_hidden_states", False)
     )
 
     # decoder outputs consists of (dec_features, layer_state, dec_hidden, dec_attn)
@@ -63,9 +68,18 @@ def forward_base_model(
         output_hidden_states=output_hidden_states,
         return_dict=return_dict,
         cache_position=cache_position,
+        **kwargs,
     )
 
     return outputs
+
+
+def _resolve_return_dict(config, return_dict: Optional[bool]) -> bool:
+    if return_dict is not None:
+        return return_dict
+    if hasattr(config, "return_dict"):
+        return config.return_dict
+    return getattr(config, "use_return_dict", True)
 
 
 def forward_with_torch_backend(
@@ -84,9 +98,14 @@ def forward_with_torch_backend(
     logits_to_keep: int | torch.Tensor = 0,
     temperature: float = 1.0,
     shift_labels: Optional[torch.LongTensor] = None,
+    topk_labels: Optional[torch.LongTensor] = None,
     **loss_kwargs,
 ) -> tuple | CausalLMOutputForPPO:
-    from verl.utils.experimental.torch_functional import FusedLinearForPPO
+    from verl.models.transformers.fused_lm_head import fused_lm_head_forward
+
+    return_dict = _resolve_return_dict(self.config, return_dict)
+    if not return_dict:
+        raise NotImplementedError("forward_with_torch_backend has to return_dict")
 
     outputs = forward_base_model(
         self,
@@ -98,13 +117,12 @@ def forward_with_torch_backend(
         use_cache=use_cache,
         output_attentions=output_attentions,
         output_hidden_states=output_hidden_states,
+        return_dict=return_dict,
         cache_position=cache_position,
+        **loss_kwargs,
     )
 
     hidden_states = outputs[0]
-
-    if not return_dict:
-        raise NotImplementedError("forward_with_torch_backend has to return_dict")
 
     # Loss calculations.
     # When the engine has already prepared globally-rolled labels (e.g. the FSDP
@@ -119,16 +137,23 @@ def forward_with_torch_backend(
     else:
         raise RuntimeError("To use forward_with_torch_backend, either labels or input_ids must be provided.")
 
-    fused_linear_for_ppo = FusedLinearForPPO(impl_backend=getattr(self, "_verl_fused_kernels_backend", "torch"))
-    log_probs, entropy = fused_linear_for_ppo.forward(
-        hidden_states=hidden_states,
-        vocab_weights=self.lm_head.weight,
-        input_ids=rolled_labels,
-        temperature=temperature,
+    kernel_labels = rolled_labels
+    if topk_labels is not None:
+        if topk_labels.shape[:-1] != rolled_labels.shape:
+            raise ValueError("topk_labels must have rolled_labels.shape as its leading dimensions")
+        kernel_labels = torch.cat((rolled_labels.unsqueeze(-1), topk_labels), dim=-1)
+    all_log_probs, entropy = fused_lm_head_forward(
+        self.lm_head,
+        hidden_states,
+        kernel_labels,
+        temperature,
+        getattr(self, "_verl_fused_kernels_backend", "torch"),
+        use_linear_cross_entropy=topk_labels is not None,
     )
 
     return CausalLMOutputForPPO(
-        log_probs=log_probs,
+        log_probs=all_log_probs[..., 0] if topk_labels is not None else all_log_probs,
+        topk_log_probs=all_log_probs[..., 1:] if topk_labels is not None else None,
         entropy=entropy,
         past_key_values=outputs.past_key_values,
         hidden_states=outputs.hidden_states,
@@ -152,9 +177,14 @@ def forward_with_triton_backend(
     logits_to_keep: int | torch.Tensor = 0,
     temperature: float = 1.0,
     shift_labels: Optional[torch.LongTensor] = None,
+    topk_labels: Optional[torch.LongTensor] = None,
     **loss_kwargs,
 ) -> tuple | CausalLMOutputForPPO:
-    from verl.utils.kernel.linear_cross_entropy import linear_cross_entropy
+    from verl.models.transformers.fused_lm_head import fused_lm_head_forward
+
+    return_dict = _resolve_return_dict(self.config, return_dict)
+    if not return_dict:
+        raise NotImplementedError("forward_with_triton_backend has to return_dict")
 
     outputs = forward_base_model(
         self,
@@ -168,12 +198,10 @@ def forward_with_triton_backend(
         output_hidden_states=output_hidden_states,
         return_dict=return_dict,
         cache_position=cache_position,
+        **loss_kwargs,
     )
 
     hidden_states = outputs[0]
-
-    if not return_dict:
-        raise NotImplementedError("forward_with_triton_backend has to return_dict")
 
     # Loss calculations. See `forward_with_torch_backend` for why `shift_labels`
     # takes precedence over local `torch.roll` (issue #6068).
@@ -186,16 +214,25 @@ def forward_with_triton_backend(
     else:
         raise RuntimeError("To use forward_with_triton_backend, either labels or input_ids must be provided.")
 
-    log_probs, entropy = linear_cross_entropy(
+    kernel_labels = rolled_labels
+    if topk_labels is not None:
+        if topk_labels.shape[:-1] != rolled_labels.shape:
+            raise ValueError("topk_labels must have rolled_labels.shape as its leading dimensions")
+        kernel_labels = torch.cat((rolled_labels.unsqueeze(-1), topk_labels), dim=-1)
+    all_log_probs, entropy = fused_lm_head_forward(
+        self.lm_head,
         hidden_states,
-        self.lm_head.weight,
-        rolled_labels,
+        kernel_labels,
         temperature,
-        "none",
+        getattr(self, "_verl_fused_kernels_backend", "triton"),
+        use_linear_cross_entropy=True,
     )
+    log_probs = all_log_probs[..., 0] if topk_labels is not None else all_log_probs
+    topk_log_probs = all_log_probs[..., 1:] if topk_labels is not None else None
 
     return CausalLMOutputForPPO(
         log_probs=log_probs,
+        topk_log_probs=topk_log_probs,
         entropy=entropy,
         past_key_values=outputs.past_key_values,
         hidden_states=outputs.hidden_states,

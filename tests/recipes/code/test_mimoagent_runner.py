@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 from uni_agent.gateway.session import SessionHandle
+from uni_agent.logging import sample_logging
 from uni_agent.tasks import TaskResult
 
 from recipes.code import mimoagent_runner as runner
@@ -33,6 +34,7 @@ async def test_native_result_preserves_partial_rewards_and_cleanup(monkeypatch, 
 
         def __init__(self, model, env, **kwargs):
             assert model.config.model_kwargs["base_url"] == "http://gateway/sessions/test/v1"
+            assert kwargs["msg_path"] == tmp_path / "agent_msgs/main.log"
             self.tool_call_errors = [False, True]
 
         def run(self, task):
@@ -45,13 +47,14 @@ async def test_native_result_preserves_partial_rewards_and_cleanup(monkeypatch, 
     monkeypatch.delenv("UNI_AGENT_LOG_DIR", raising=False)
     path = tmp_path / "harness.yaml"
     path.write_text(yaml.safe_dump({"agent": {"type": "codex"}, "model": {"model_name": "policy"}}))
-    result = await runner.mimoagent_runner(
-        raw_prompt="task text",
-        session=SessionHandle("test", base_url="http://gateway/sessions/test/v1"),
-        sample_index=0,
-        harness_config=str(path),
-        tools_kwargs={"instance": {"docker_image": "fixture"}},
-    )
+    with sample_logging("test", tmp_path / "task.log"):
+        result = await runner.mimoagent_runner(
+            raw_prompt="task text",
+            session=SessionHandle("test", base_url="http://gateway/sessions/test/v1"),
+            sample_index=0,
+            harness_config=str(path),
+            tools_kwargs={"instance": {"docker_image": "fixture"}},
+        )
     assert isinstance(result, TaskResult)
     assert result.reward == reward and result.finished is True
     assert result.extra_info["agent_completed"] == (status == "Idle")
